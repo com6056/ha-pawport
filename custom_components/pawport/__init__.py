@@ -64,4 +64,4 @@ def _remove_stale_devices(
     for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
         ids = {i[1] for i in device.identifiers if i[0] == DOMAIN}
         if ids and not ids & current:
-            registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+            registry.async_remove_device(device.id)
