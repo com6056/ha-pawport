@@ -293,6 +293,27 @@ def test_pet_model_edge_cases() -> None:
     assert no_date.last_transit is None
 
 
+def test_out_of_range_transit_is_dropped() -> None:
+    """A transit time Home Assistant can't show is skipped, not the newest trip."""
+    pet = Pet.from_api(
+        {
+            "petID": "p",
+            "latestActivity": {
+                "activity": {
+                    "transits": [
+                        {"transitAt": "2026-10-06T00:00:00Z"},
+                        {"transitAt": "9999-12-31T23:59:59-01:00"},
+                        {"transitAt": "9999-12-31 23:59:59"},
+                    ]
+                },
+            },
+        },
+        default_zone=ZoneInfo(HOME_TIMEZONE),
+    )
+    assert pet.last_transit is not None
+    assert pet.last_transit.transit_at == datetime(2026, 10, 6, tzinfo=UTC)
+
+
 def test_tag_model_edge_cases() -> None:
     # The app's scale: 2.0 V is empty and 3.2 V full. A fresh cell reads 3.24.
     assert Tag.from_api({"tagID": "t", "batteryLevel": 3.24}).battery_level == 100

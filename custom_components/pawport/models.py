@@ -77,6 +77,12 @@ def _parse_time(value: Any, zone: tzinfo | None = None) -> datetime | None:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=zone or UTC)
+    try:
+        # Home Assistant shows times in UTC, and a year-1 or year-9999 time with
+        # an offset has none.
+        parsed.astimezone(UTC)
+    except OverflowError:
+        return None
     return parsed
 
 
@@ -152,6 +158,8 @@ class DoorState:
     firmware_version: str | None
     latest_firmware_version: str | None
     offline_since: datetime | None
+    # From the raw field, so a time that can't be parsed still reads offline.
+    online: bool
     updated_at: datetime | None
     open_time: int | None = None
     open_angle: int | None = None
@@ -221,11 +229,6 @@ class DoorState:
             return None
         return self.charger == CHARGER_CHARGING
 
-    @property
-    def online(self) -> bool:
-        """Return whether the cloud currently reaches the door."""
-        return self.offline_since is None
-
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> DoorState:
         """Build from one ``doorStates`` element."""
@@ -241,6 +244,7 @@ class DoorState:
             firmware_version=data.get("firmwareVersion"),
             latest_firmware_version=data.get("latestAvailableFirmwareVersion"),
             offline_since=_parse_time(data.get("offlineSince")),
+            online=data.get("offlineSince") is None,
             updated_at=_parse_time(data.get("updatedAt")),
             open_time=_as_int(data.get("openTime")),
             open_angle=_as_int(data.get("leftAngle")),

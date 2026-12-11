@@ -181,6 +181,9 @@
       },
       "battery_voltage": {
         "name": "Battery voltage"
+      },
+      "last_seen": {
+        "name": "Last seen"
       }
     }
   },

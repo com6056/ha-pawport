@@ -30,6 +30,7 @@ from .conftest import DOOR_ID, EMAIL, TOKEN, FakePawport, setup_entry
 LOCK = "lock.dog_door"
 DOOR = "cover.dog_door"
 BATTERY = "sensor.dog_door_battery"
+LAST_SEEN = "sensor.dog_door_last_seen"
 CHARGING = "binary_sensor.dog_door_charging"
 PLUGGED_IN = "binary_sensor.dog_door_plugged_in"
 INSIDE_SENSOR = "binary_sensor.dog_door_inside_sensor"
@@ -269,3 +270,59 @@ async def test_problem_sensor(
     state = hass.states.get("binary_sensor.dog_door_problem")
     assert state.state == expected
     assert state.attributes["device_class"] == "problem"
+
+
+@pytest.mark.usefixtures("pawport")
+async def test_last_seen_is_off_by_default(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    await setup_entry(hass, config_entry)
+    entry = er.async_get(hass).async_get(LAST_SEEN)
+    assert entry is not None
+    assert entry.entity_category is EntityCategory.DIAGNOSTIC
+    assert entry.disabled_by is er.RegistryEntryDisabler.INTEGRATION
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+async def test_last_seen(
+    hass: HomeAssistant,
+    pawport: FakePawport,
+    config_entry: MockConfigEntry,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The door's own report time, which moves about every 2 minutes."""
+    await setup_entry(hass, config_entry)
+    state = hass.states.get(LAST_SEEN)
+    assert state.state == "2026-10-06T20:00:00+00:00"
+    assert state.attributes["device_class"] == "timestamp"
+    assert "state_class" not in state.attributes
+
+    pawport.door_state()["updatedAt"] = "2026-10-06T20:02:00.000Z"
+    await tick(hass, freezer)
+    assert hass.states.get(LAST_SEEN).state == "2026-10-06T20:02:00+00:00"
+
+    # Still shown while the cloud says the door is offline, when it matters most.
+    pawport.door_state().update(
+        offlineSince="2026-10-06T20:03:00Z", updatedAt="2026-10-06T20:02:30.000Z"
+    )
+    await tick(hass, freezer)
+    assert hass.states.get("binary_sensor.dog_door_connectivity").state == "off"
+    assert hass.states.get(LAST_SEEN).state == "2026-10-06T20:02:30+00:00"
+
+
+@pytest.mark.usefixtures("entity_registry_enabled_by_default")
+@pytest.mark.parametrize(
+    "value",
+    [None, "not a time", "9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00"],
+)
+async def test_last_seen_unreadable(
+    hass: HomeAssistant,
+    pawport: FakePawport,
+    config_entry: MockConfigEntry,
+    value: str | None,
+) -> None:
+    """A missing, malformed or out-of-range time reads unknown and breaks nothing."""
+    pawport.door_state()["updatedAt"] = value
+    await setup_entry(hass, config_entry)
+    assert hass.states.get(LAST_SEEN).state == "unknown"
+    assert hass.states.get(BATTERY).state == "87"

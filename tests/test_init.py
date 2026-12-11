@@ -177,6 +177,7 @@ async def test_entities_registered(
         "time_to_close",
         "open_angle",
         "battery",
+        "last_seen",
         "charging",
         "plugged_in",
         "problem",

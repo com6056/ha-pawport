@@ -364,3 +364,10 @@ def test_door_open_state(indicator: int | None, open_state: str | None) -> None:
 def test_door_problem(indicator: int | None, problem: bool | None) -> None:
     state = DoorState.from_api({"doorID": "d", "doorActivityIndicator": indicator})
     assert state.problem is problem
+
+
+@pytest.mark.parametrize("value", ["", "not a time", "9999-12-31T23:59:59-01:00"])
+def test_unparseable_offline_since_still_reads_offline(value: str) -> None:
+    state = DoorState.from_api({"doorID": "d", "offlineSince": value})
+    assert state.offline_since is None
+    assert state.online is False

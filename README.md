@@ -26,6 +26,7 @@ Each door, pet and Smart Pet Tag on the account becomes a device. New ones appea
 | Plugged in | Binary sensor | |
 | Problem | Binary sensor | On when the door reports a jam or an alarm |
 | Connectivity | Binary sensor | Off while the Pawport cloud can't reach the door |
+| Last seen | Sensor | When the door last reported to Pawport, normally every 2 minutes, off by default |
 | Inside sensor, Outside sensor | Binary sensor | Whether each of the door's sensors is connected |
 | Rain lock active, Lightning lock active | Binary sensor | On while a weather lock is holding the door shut |
 | Firmware | Update | Shows when new firmware is out (install it from the Pawport app) |

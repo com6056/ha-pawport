@@ -83,6 +83,15 @@ DOOR_SENSORS: tuple[DoorSensorDescription, ...] = (
         # The battery is an optional accessory; without one the door reads 0.
         exists_fn=lambda s: s.has_battery is True,
     ),
+    DoorSensorDescription(
+        key="last_seen",
+        translation_key="last_seen",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        # The door reports about every 2 minutes, so this changes that often.
+        entity_registry_enabled_default=False,
+        value_fn=lambda s: s.updated_at,
+    ),
 )
 
 PET_SENSORS: tuple[PetSensorDescription, ...] = (

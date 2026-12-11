@@ -74,6 +74,9 @@
       },
       "time_outside_today": {
         "default": "mdi:timer-sand"
+      },
+      "last_seen": {
+        "default": "mdi:heart-pulse"
       }
     }
   }
