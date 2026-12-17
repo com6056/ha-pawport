@@ -66,16 +66,42 @@
         "name": "Lightning lock active"
       },
       "inside_sensor": {
-        "name": "Inside sensor"
+        "name": "Inside sensor",
+        "state_attributes": {
+          "firmware_version": {
+            "name": "Firmware version"
+          }
+        }
       },
       "outside_sensor": {
-        "name": "Outside sensor"
+        "name": "Outside sensor",
+        "state_attributes": {
+          "firmware_version": {
+            "name": "Firmware version"
+          }
+        }
       },
       "outdoor_door_sensor": {
-        "name": "Outdoor door sensor"
+        "name": "Outdoor door sensor",
+        "state_attributes": {
+          "firmware_version": {
+            "name": "Firmware version"
+          }
+        }
       },
       "external_sensor": {
-        "name": "External sensor"
+        "name": "External sensor",
+        "state_attributes": {
+          "firmware_version": {
+            "name": "Firmware version"
+          }
+        }
+      },
+      "health": {
+        "name": "Self-check"
+      },
+      "sleep_mode": {
+        "name": "Sleep mode"
       }
     },
     "light": {
@@ -120,6 +146,48 @@
       },
       "light_schedule": {
         "name": "Light schedule",
+        "state_attributes": {
+          "start": {
+            "name": "Start"
+          },
+          "end": {
+            "name": "End"
+          },
+          "days": {
+            "name": "Days"
+          }
+        }
+      },
+      "named_light_schedule": {
+        "name": "Light schedule {name}",
+        "state_attributes": {
+          "start": {
+            "name": "Start"
+          },
+          "end": {
+            "name": "End"
+          },
+          "days": {
+            "name": "Days"
+          }
+        }
+      },
+      "roam_schedule": {
+        "name": "Roam schedule {name}",
+        "state_attributes": {
+          "start": {
+            "name": "Start"
+          },
+          "end": {
+            "name": "End"
+          },
+          "days": {
+            "name": "Days"
+          }
+        }
+      },
+      "unnamed_roam_schedule": {
+        "name": "Roam schedule",
         "state_attributes": {
           "start": {
             "name": "Start"
@@ -184,6 +252,15 @@
       },
       "last_seen": {
         "name": "Last seen"
+      },
+      "last_restart": {
+        "name": "Last restart"
+      },
+      "last_rest": {
+        "name": "Last rest"
+      },
+      "rests_today": {
+        "name": "Rests today"
       }
     }
   },
@@ -196,6 +273,12 @@
     },
     "update_failed": {
       "message": "Couldn't update from Pawport: {error}"
+    }
+  },
+  "issues": {
+    "field_dropped": {
+      "title": "Pawport stopped answering {field}",
+      "description": "Pawport no longer answers `{field}`. The integration reads everything else without it, so anything built from it reads unknown. If the field is part of the main 30-second read, it also removes no devices or entities the account seems to have lost until Home Assistant restarts or the integration is reloaded. Check for an update to the Pawport integration, or report this on its issue tracker. This clears when Home Assistant restarts and Pawport answers the field again."
     }
   }
 }

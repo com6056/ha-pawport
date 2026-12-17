@@ -173,13 +173,13 @@ async def test_tag_junk_battery_reading_keeps_last_value(
     pawport.context["tags"][0]["batteryLevel"] = 1
     freezer.tick(SCAN_INTERVAL)
     async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.biscuit_s_tag_battery").state == "80"
 
     pawport.context["tags"][0]["batteryLevel"] = 3.1
     freezer.tick(SCAN_INTERVAL)
     async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.biscuit_s_tag_battery").state == "92"
 
 
@@ -236,7 +236,7 @@ async def test_pets_and_tags_come_and_go(
     pawport.context["tags"].append({**copy.deepcopy(TAG), "tagID": "tag-2", "name": "Mochi's tag"})
     freezer.tick(SCAN_INTERVAL)
     async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.mochi_last_door_event") is not None
     assert hass.states.get("sensor.mochi_s_tag_battery") is not None
 
@@ -246,12 +246,12 @@ async def test_pets_and_tags_come_and_go(
     pawport.context["tags"] = pawport.context["tags"][1:]
     freezer.tick(SCAN_INTERVAL)
     async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert hass.states.get("sensor.biscuit_last_door_event").state == "unavailable"
     assert hass.states.get("sensor.biscuit_s_tag_battery").state == "unavailable"
 
     await hass.config_entries.async_reload(config_entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     devices = dr.async_get(hass)
     assert (
         devices.async_get_device_by_identifier((DOMAIN, f"pet_{PET_ID}"), config_entry.entry_id)

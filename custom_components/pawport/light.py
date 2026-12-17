@@ -13,6 +13,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util.color import brightness_to_value, value_to_brightness
 
 from . import PawportConfigEntry
+from .const import SETTLE_WINDOW
 from .coordinator import PawportCoordinator
 from .entity import PawportDoorEntity, async_add_door_entities
 
@@ -24,8 +25,9 @@ BRIGHTNESS_SCALE = (1, 5)
 
 # A light change reaches the cloud 2-4 seconds after the command (seen live),
 # so the poll right after it still reads the old value. Until the cloud
-# catches up, or this long at most, the light shows what was asked for.
-SETTLE_SECONDS = 15.0
+# catches up, or this long at most, the light shows what was asked for. The
+# same window, and the coordinator's follow-up polls, as every other entity.
+SETTLE_SECONDS = SETTLE_WINDOW
 
 LIGHTS = LightEntityDescription(
     key="lights", translation_key="lights", entity_category=EntityCategory.CONFIG
@@ -62,9 +64,9 @@ class PawportLight(PawportDoorEntity, LightEntity):
         """Initialize for one door."""
         super().__init__(coordinator, door_id, description)
         self._attr_supported_color_modes = {ColorMode.RGB}
-        # What was last asked for, shown until the cloud reports it.
-        self._pending: dict[str, Any] = {}
-        self._pending_until = 0.0
+        # Per value asked for: (value, what the cloud reported when it was sent,
+        # deadline). Shown until the cloud reports any change or the deadline.
+        self._pending_values: dict[str, tuple[Any, Any, float]] = {}
 
     def _reported(self) -> dict[str, Any]:
         state = self.door_state
@@ -78,11 +80,16 @@ class PawportLight(PawportDoorEntity, LightEntity):
     def _value(self, key: str) -> Any:
         """Return a reading, preferring a just-sent value the cloud hasn't caught up with."""
         reported = self._reported().get(key)
-        if key in self._pending:
-            if reported == self._pending[key] or time.monotonic() >= self._pending_until:
-                del self._pending[key]
+        if key in self._pending_values:
+            value, baseline, until = self._pending_values[key]
+            # Any change ends the wait, so a color the door rounds, or a change
+            # made at the door, shows at once.
+            if reported != baseline or time.monotonic() >= until:
+                del self._pending_values[key]
+                if not self._pending_values:
+                    self.coordinator.untrack_pending(self)
             else:
-                return self._pending[key]
+                return value
         return reported
 
     @property
@@ -137,12 +144,28 @@ class PawportLight(PawportDoorEntity, LightEntity):
             for command, arguments in commands:
                 await self.coordinator.client.send_door_command(self.door_id, command, arguments)
 
-        previous = self._pending
-        self._pending = {**previous, **expected}
-        self._pending_until = time.monotonic() + SETTLE_SECONDS
+        previous = self._pending_values
+        reported = self._reported()
+        until = time.monotonic() + SETTLE_SECONDS
+        pending = dict(previous)
+        for key, value in expected.items():
+            if value != reported.get(key):
+                pending[key] = (value, reported.get(key), until)
+            else:
+                # Asking for what is already reported ends an earlier wait.
+                pending.pop(key, None)
+        self._pending_values = pending
+        if pending:
+            self.coordinator.track_pending(self)
+        else:
+            self.coordinator.untrack_pending(self)
         try:
             await self.coordinator.async_command(send)
         except Exception:
-            self._pending = previous
+            self._pending_values = previous
+            if previous:
+                self.coordinator.track_pending(self)
+            else:
+                self.coordinator.untrack_pending(self)
             self.async_write_ha_state()
             raise

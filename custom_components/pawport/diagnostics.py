@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -17,6 +18,8 @@ TO_REDACT = {
     CONF_PASSWORD,
     CONF_REFRESH_TOKEN,
     "emailAddress",
+    # Carried by the door health report; the models drop it, this is a backstop.
+    "matterOnboardingPayload",
     "userID",
 }
 
@@ -28,4 +31,9 @@ async def async_get_config_entry_diagnostics(
     return {
         "entry": async_redact_data(dict(entry.data), TO_REDACT),
         "account": async_redact_data(entry.runtime_data.data.raw, TO_REDACT),
+        # Parsed, and from an allowlist: the raw report holds the Matter code.
+        "door_health": {
+            door_id: dataclasses.asdict(health)
+            for door_id, health in (entry.runtime_data.data.door_health or {}).items()
+        },
     }

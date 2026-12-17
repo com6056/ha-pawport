@@ -21,6 +21,15 @@
       },
       "light_schedule": {
         "default": "mdi:calendar-clock"
+      },
+      "named_light_schedule": {
+        "default": "mdi:calendar-clock"
+      },
+      "roam_schedule": {
+        "default": "mdi:calendar-arrow-right"
+      },
+      "unnamed_roam_schedule": {
+        "default": "mdi:calendar-arrow-right"
       }
     },
     "light": {
@@ -37,6 +46,15 @@
       },
       "lightning_lock_active": {
         "default": "mdi:weather-lightning"
+      },
+      "sleep_mode": {
+        "default": "mdi:sleep",
+        "state": {
+          "off": "mdi:sleep-off"
+        }
+      },
+      "health": {
+        "default": "mdi:stethoscope"
       }
     },
     "number": {
@@ -77,6 +95,15 @@
       },
       "last_seen": {
         "default": "mdi:heart-pulse"
+      },
+      "last_rest": {
+        "default": "mdi:sleep"
+      },
+      "rests_today": {
+        "default": "mdi:counter"
+      },
+      "last_restart": {
+        "default": "mdi:restart"
       }
     }
   }

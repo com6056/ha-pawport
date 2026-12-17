@@ -26,8 +26,10 @@ Each door, pet and Smart Pet Tag on the account becomes a device. New ones appea
 | Plugged in | Binary sensor | |
 | Problem | Binary sensor | On when the door reports a jam or an alarm |
 | Connectivity | Binary sensor | Off while the Pawport cloud can't reach the door |
-| Last seen | Sensor | When the door last reported to Pawport, normally every 2 minutes, off by default |
-| Inside sensor, Outside sensor | Binary sensor | Whether each of the door's sensors is connected |
+| Last seen | Sensor | When the door last reported to Pawport, every few minutes and on each door event, off by default |
+| Self-check | Binary sensor | On when the door's own health report names a problem: any part not reading "healthy", or a fault flag. The report is in its attributes. Unknown while the door is offline or its report is out of date. Only for doors that send one (firmware 3.x). Problem, above, is the door's jam or alarm signal; this is its wider self-check |
+| Last restart | Sensor | When the door last started, worked out from its uptime. Only for doors that report it (firmware 3.x) |
+| Inside sensor, Outside sensor | Binary sensor | Whether each of the door's sensors is connected. Its firmware version is an attribute |
 | Rain lock active, Lightning lock active | Binary sensor | On while a weather lock is holding the door shut |
 | Firmware | Update | Shows when new firmware is out (install it from the Pawport app) |
 
@@ -48,7 +50,8 @@ Schedules set up in the Pawport app:
 | Entity | Type | Notes |
 | --- | --- | --- |
 | Schedule *name* | Switch | One per lock schedule, to turn it on or off. Its attributes show the days, the time window, and what it allows (in only, out only, or locked) |
-| Light schedule | Switch | Turns the door's light schedule on or off |
+| Light schedule | Switch | Turns a light schedule on or off. A door with several gets one each, named after them |
+| Roam schedule *name* | Switch | One per roam schedule (the door held open), to turn it on or off |
 
 ### Pet
 
@@ -68,6 +71,10 @@ There's no inside or outside sensor on purpose. A pet opening the door from insi
 | Battery | Sensor | Keeps its last good reading through a junk one |
 | Battery voltage | Sensor | The coin cell's voltage, off by default |
 | Connectivity | Binary sensor | |
+| Firmware | Update | Shows when new tag firmware is out (install it from the Pawport app) |
+| Sleep mode | Binary sensor | Whether Sleep mode is on (turn it on or off in the Pawport app) |
+| Last rest | Sensor | When Sleep mode last paused the tag while the pet rested near the door. Only for tags with Sleep mode |
+| Rests today | Sensor | How many times that happened today. Tags report rests through the door, so they show up while the tag is near it |
 
 ## Installation
 
@@ -153,11 +160,14 @@ automation:
 
 ## How it updates
 
-The integration polls the Pawport cloud every 30 seconds and right after every command. There's no local API, so it needs internet access.
+The integration polls the Pawport cloud every 30 seconds and right after every command. The cloud can take a second or two to report a change, so until it does the lock reads locking or unlocking, the door opening or closing, and a setting (lights included) shows its new value, with a few quick door-only checks in the next 10 seconds. If the change never shows within 15 seconds, the cloud's reading comes back.
+
+The door's self-check is read every 5 minutes, the tags' rests every 15 and tag firmware hourly, each in its own query beside the main poll. If one fails, only its entities go unavailable, and only after three failures in a row. If Pawport renames or removes a field, the integration reads everything else without it and raises a repair in Home Assistant naming the field. If the field is part of the main 30-second read, it also removes no devices or entities on its own until Home Assistant restarts or the integration is reloaded. Some fields can't be left out safely: IDs, the doors themselves, a list whose IDs appear nowhere else in the read (tags, schedules), and names shared by several parts of the read (such as `name`, `firmwareVersion` or a schedule's times). Losing one of those still stops updates until the integration is updated, as before. There's no local API, so it needs internet access.
 
 ## Known limitations
 
 - Schedules can be turned on and off, but creating or editing them, and per-pet door access, stay in the Pawport app.
+- Sleep mode is turned on and off in the Pawport app, which asks you to bring the tag to the door.
 - Firmware updates are shown but not installed from Home Assistant.
 - State can lag the door by up to 30 seconds when it changes outside Home Assistant.
 

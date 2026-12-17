@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, time, timedelta, tzinfo
+from typing import Any
 
 from homeassistant.components.sensor import (
     RestoreSensor,
@@ -16,6 +17,7 @@ from homeassistant.components.sensor import (
 from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfElectricPotential, UnitOfTime
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from . import PawportConfigEntry
@@ -26,7 +28,7 @@ from .entity import (
     async_add_door_feature_entities,
     async_add_new_entities,
 )
-from .models import DoorState, Pet, Tag
+from .models import DoorHealth, DoorState, Pet, Tag, TagSleep
 
 PARALLEL_UPDATES = 0
 
@@ -88,7 +90,8 @@ DOOR_SENSORS: tuple[DoorSensorDescription, ...] = (
         translation_key="last_seen",
         device_class=SensorDeviceClass.TIMESTAMP,
         entity_category=EntityCategory.DIAGNOSTIC,
-        # The door reports about every 2 minutes, so this changes that often.
+        # The door reports about every 5 minutes (2 before firmware 3.x), and
+        # on every door event, so this changes that often.
         entity_registry_enabled_default=False,
         value_fn=lambda s: s.updated_at,
     ),
@@ -122,6 +125,59 @@ PET_SENSORS: tuple[PetSensorDescription, ...] = (
         suggested_unit_of_measurement=UnitOfTime.MINUTES,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda p: (p.activity.time_outside or 0) if p.activity and _today(p) else 0,
+    ),
+)
+
+# Successive reports of one boot can put it a minute apart.
+BOOT_JITTER = timedelta(minutes=2)
+
+# When the door last started, from its uptime (firmware 3.x).
+LAST_RESTART = SensorEntityDescription(
+    key="last_restart",
+    translation_key="last_restart",
+    device_class=SensorDeviceClass.TIMESTAMP,
+    entity_category=EntityCategory.DIAGNOSTIC,
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class TagRestDescription(SensorEntityDescription):
+    """Describes a reading from a tag's Sleep mode rests."""
+
+    value_fn: Callable[[TagSleep, tzinfo | None], SensorValue]
+
+
+def _midnight(zone: tzinfo | None) -> datetime:
+    """Return today's midnight in the pet's home time zone, like its trips."""
+    # Through UTC, so a zone whose clocks change at midnight gets a real time.
+    local = datetime.combine(
+        dt_util.now(zone).date(), time(), zone or dt_util.get_default_time_zone()
+    )
+    return local.astimezone(UTC).astimezone(local.tzinfo)
+
+
+def _rests_today(sleep: TagSleep, zone: tzinfo | None) -> int:
+    """Count today's rests."""
+    return sleep.rests_since(_midnight(zone))
+
+
+# Each rest is a stretch Sleep mode paused the tag while the pet lay still
+# near the door. Tags report them through the door, so they only arrive
+# while the tag is near one, and only with Sleep mode on.
+TAG_REST_SENSORS: tuple[TagRestDescription, ...] = (
+    TagRestDescription(
+        key="last_rest",
+        translation_key="last_rest",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda sleep, _zone: sleep.last_rest,
+    ),
+    # TOTAL with a midnight reset, not TOTAL_INCREASING: the cloud returns a
+    # limited window of rests, so the count can drop without being a reset.
+    TagRestDescription(
+        key="rests_today",
+        translation_key="rests_today",
+        state_class=SensorStateClass.TOTAL,
+        value_fn=_rests_today,
     ),
 )
 
@@ -175,6 +231,22 @@ async def async_setup_entry(
         async_add_entities,
         lambda a: a.tags,
         lambda tag_id: [TagSensor(coordinator, tag_id, d) for d in TAG_SENSORS],
+    )
+    async_add_new_entities(
+        coordinator,
+        async_add_entities,
+        # Only once a door has reported its uptime (firmware 3.x).
+        lambda a: [
+            d for d, h in (a.door_health or {}).items() if d in a.doors and h.booted_at is not None
+        ],
+        lambda door_id: [LastRestartSensor(coordinator, door_id, LAST_RESTART)],
+    )
+    async_add_new_entities(
+        coordinator,
+        async_add_entities,
+        # Only tags that support Sleep mode.
+        lambda a: [t for t, s in (a.tag_sleep or {}).items() if t in a.tags and s.supported],
+        lambda tag_id: [TagRestSensor(coordinator, tag_id, d) for d in TAG_REST_SENSORS],
     )
 
 
@@ -246,3 +318,109 @@ class TagSensor(PawportTagEntity, RestoreSensor):
     def native_value(self) -> SensorValue:
         """Return the last good reading."""
         return self._last
+
+
+@dataclass
+class _BootData(ExtraStoredData):
+    """The boot a Last restart value belongs to, kept across restarts."""
+
+    generation: str | None
+    booted_at: datetime | None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable dict."""
+        return {
+            "generation": self.generation,
+            "booted_at": self.booted_at.isoformat() if self.booted_at else None,
+        }
+
+
+class LastRestartSensor(PawportDoorEntity, SensorEntity, RestoreEntity):
+    """When the door last started.
+
+    Worked out from the door's uptime at each report, so successive reports
+    can differ by a minute. The value only moves for a new boot generation
+    or a change of BOOT_JITTER or more (a wrong first reading, or a door that
+    reports no generation), and it survives a Home Assistant restart, so an
+    automation on it doesn't fire for a restart that never happened.
+    """
+
+    _boot: _BootData | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the boot this entity last showed."""
+        await super().async_added_to_hass()
+        if (data := await self.async_get_last_extra_data()) is not None:
+            stored = data.as_dict()
+            raw = stored.get("booted_at")
+            booted_at = dt_util.parse_datetime(raw) if isinstance(raw, str) else None
+            generation = stored.get("generation")
+            self._boot = _BootData(generation if isinstance(generation, str) else None, booted_at)
+
+    @property
+    def extra_restore_state_data(self) -> _BootData | None:
+        """Return the boot to restore."""
+        return self._boot
+
+    @property
+    def health(self) -> DoorHealth | None:
+        """Return this door's health from the latest diagnostics query."""
+        return (self.coordinator.data.door_health or {}).get(self.door_id)
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the health query is not answering."""
+        return super().available and self.health is not None
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return when the door started."""
+        health = self.health
+        if health is None or health.booted_at is None:
+            return self._boot.booted_at if self._boot else None
+        boot = self._boot
+        if (
+            boot is None
+            or boot.booted_at is None
+            or (health.boot_generation is not None and health.boot_generation != boot.generation)
+            or abs(health.booted_at - boot.booted_at) >= BOOT_JITTER
+        ):
+            self._boot = _BootData(health.boot_generation, health.booted_at)
+        return self._boot.booted_at if self._boot else None
+
+
+class TagRestSensor(PawportTagEntity, SensorEntity):
+    """A reading from a tag's Sleep mode rests."""
+
+    entity_description: TagRestDescription
+
+    @property
+    def sleep(self) -> TagSleep | None:
+        """Return this tag's rests from the latest diagnostics query."""
+        return (self.coordinator.data.tag_sleep or {}).get(self.tag_id)
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the rest history query is not answering."""
+        return super().available and self.sleep is not None
+
+    @property
+    def _zone(self) -> tzinfo | None:
+        tag = self.tag
+        pet = self.coordinator.data.pets.get(tag.pet_id or "") if tag else None
+        return pet.timezone if pet else None
+
+    @property
+    def native_value(self) -> SensorValue:
+        """Return the reading."""
+        sleep = self.sleep
+        if sleep is None:  # pragma: no cover - not read while unavailable
+            return None
+        return self.entity_description.value_fn(sleep, self._zone)
+
+    @property
+    def last_reset(self) -> datetime | None:
+        """Return midnight for the daily count."""
+        if self.entity_description.state_class is not SensorStateClass.TOTAL:
+            return None
+        return _midnight(self._zone)

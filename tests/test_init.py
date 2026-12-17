@@ -24,7 +24,7 @@ async def tick(
 ) -> None:
     freezer.tick(by)
     async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 async def test_setup_and_unload(
@@ -117,7 +117,7 @@ async def test_new_door_appears_and_old_one_is_removed(
     pawport.context["doors"].pop(0)
     pawport.context["doorStates"].pop(0)
     await hass.config_entries.async_reload(config_entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     devices = dr.async_get(hass)
     assert devices.async_get_device_by_identifier((DOMAIN, DOOR_ID), config_entry.entry_id) is None
     assert (
@@ -185,11 +185,24 @@ async def test_entities_registered(
         "rain_lock_active",
         "lightning_lock_active",
         "firmware",
+        "health",
+        "last_restart",
     )
     pet_keys = ("last_door_event", "last_trip", "trips_today", "time_outside_today")
     assert sorted(e.unique_id for e in entities) == sorted(
         [f"{DOOR_ID}_{key}" for key in door_keys]
         + [f"pet_{PET_ID}_{key}" for key in pet_keys]
-        + [f"tag_{TAG_ID}_{key}" for key in ("battery", "battery_voltage", "online")]
-        + [f"lock_schedule_{SCHEDULE_ID}", f"{DOOR_ID}_light_schedule"]
+        + [
+            f"tag_{TAG_ID}_{key}"
+            for key in (
+                "battery",
+                "battery_voltage",
+                "online",
+                "firmware",
+                "last_rest",
+                "rests_today",
+                "sleep_mode",
+            )
+        ]
+        + [f"lock_schedule_{SCHEDULE_ID}", f"{DOOR_ID}_light_schedule", "roam_schedule_roam-1"]
     )

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
+import time
+from typing import Any
 
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
@@ -11,9 +13,11 @@ from homeassistant.helpers.entity import Entity, EntityDescription
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MANUFACTURER
+from .const import DOMAIN, LOGGER, MANUFACTURER, SETTLE_WINDOW
 from .coordinator import PawportCoordinator
 from .models import Account, Door, DoorState, Pet, Tag
+
+_UNSET: Any = object()
 
 
 def pet_identifier(pet_id: str) -> str:
@@ -47,6 +51,67 @@ class PawportEntity(CoordinatorEntity[PawportCoordinator]):
         super().__init__(coordinator)
         self.entity_description = description
         self._attr_unique_id = f"{object_id}_{description.key}"
+        # A value just asked for, shown until the cloud reports a change or
+        # SETTLE_WINDOW passes; _UNSET when there is none. Each entity keeps
+        # its own deadline, so one command never stretches another's.
+        self._pending: Any = _UNSET
+        self._pending_from: Any = None
+        self._pending_until = 0.0
+
+    # Whether the coordinator's door-only snapshot read can confirm this
+    # entity's commands; schedules are not door state, so they say no.
+    settles_from_snapshot = True
+
+    def settled[V](self, reported: V) -> V:
+        """Return the value asked for while the cloud still reports the old one.
+
+        Any change from what the cloud reported when the command was sent
+        ends the wait, whether it is the command landing or someone changing
+        it at the door or in the app, so the newer reading is never hidden.
+        """
+        if self._pending is not _UNSET:
+            if reported != self._pending_from or time.monotonic() >= self._pending_until:
+                self._clear_pending()
+            else:
+                pending: V = self._pending
+                return pending
+        return reported
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Stop holding the coordinator's follow-up polls once removed."""
+        await super().async_will_remove_from_hass()
+        self.coordinator.untrack_pending(self)
+
+    def _clear_pending(self) -> None:
+        if self._pending is not _UNSET:
+            LOGGER.debug("%s settled", self.entity_id)
+        self._pending = _UNSET
+        self.coordinator.untrack_pending(self)
+
+    async def async_command_expecting(
+        self, expected: Any, reported: Any, command: Callable[[], Awaitable[None]]
+    ) -> None:
+        """Run a command and show ``expected`` until the cloud reports a change.
+
+        ``reported`` is what the cloud shows now. The value shows at once and
+        is dropped if the command fails, so a rejected change never looks
+        applied. Asking for what is already reported shows nothing pending.
+        """
+        if expected != reported:
+            self._pending, self._pending_from = expected, reported
+            self._pending_until = time.monotonic() + SETTLE_WINDOW
+            self.coordinator.track_pending(self)
+        else:
+            # Asking for what the cloud already reports, such as undoing a
+            # command still landing, ends any earlier wait.
+            self._clear_pending()
+        self.async_write_ha_state()
+        try:
+            await self.coordinator.async_command(command)
+        except Exception:
+            self._clear_pending()
+            self.async_write_ha_state()
+            raise
 
 
 class PawportDoorEntity(PawportEntity):
@@ -84,10 +149,14 @@ class PawportDoorEntity(PawportEntity):
         """Available while the poll succeeds and the door reports state."""
         return super().available and self.door_state is not None
 
-    async def async_send(self, command: str, arguments: dict[str, object]) -> None:
-        """Send a command to this door and refresh."""
-        await self.coordinator.async_command(
-            lambda: self.coordinator.client.send_door_command(self.door_id, command, arguments)
+    async def async_send(
+        self, command: str, arguments: dict[str, object], expected: Any, reported: Any
+    ) -> None:
+        """Send a command to this door and refresh, showing ``expected`` while it lands."""
+        await self.async_command_expecting(
+            expected,
+            reported,
+            lambda: self.coordinator.client.send_door_command(self.door_id, command, arguments),
         )
 
 
@@ -166,7 +235,9 @@ def async_add_new_entities(
     @callback
     def _add_new() -> None:
         current = set(ids(coordinator.data))
-        if remove_gone is not None:
+        # While a field is left out of the main read, something missing from it
+        # may only be unread, so nothing is removed until it reads in full.
+        if remove_gone is not None and not coordinator.client.dropped_fields("authDataGet"):
             platform, unique_id = remove_gone
             registry = er.async_get(coordinator.hass)
             for gone in known - current:

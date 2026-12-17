@@ -164,7 +164,7 @@ async def test_on_without_brightness_or_color(
 async def tick(hass: HomeAssistant, freezer: FrozenDateTimeFactory, by: timedelta) -> None:
     freezer.tick(by)
     async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 async def test_shows_the_new_value_while_the_cloud_catches_up(

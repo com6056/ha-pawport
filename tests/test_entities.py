@@ -40,7 +40,7 @@ OUTSIDE_SENSOR = "binary_sensor.dog_door_outside_sensor"
 async def tick(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
     freezer.tick(SCAN_INTERVAL)
     async_fire_time_changed(hass)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 async def call(hass: HomeAssistant, domain: str, service: str, entity_id: str) -> None:
@@ -238,7 +238,7 @@ async def test_command_auth_failure_starts_reauth(
     pawport.valid_token = "revoked"
     with pytest.raises(HomeAssistantError, match="Sign in again"):
         await call(hass, LOCK_DOMAIN, SERVICE_UNLOCK, LOCK)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     flows = hass.config_entries.flow.async_progress()
     assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
 

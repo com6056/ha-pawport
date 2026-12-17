@@ -74,11 +74,17 @@ class PawportSelect(PawportDoorEntity, SelectEntity):
     def current_option(self) -> str | None:
         """Return the current option, or None if the door reports another value."""
         state = self.door_state
-        value = self.entity_description.value_fn(state) if state else None
+        value = self.settled(self.entity_description.value_fn(state) if state else None)
         option = None if value is None else str(value)
         return option if option in self.options else None
 
     async def async_select_option(self, option: str) -> None:
         """Change the setting."""
         description = self.entity_description
-        await self.async_send(description.command, {description.argument: int(option)})
+        state = self.door_state
+        await self.async_send(
+            description.command,
+            {description.argument: int(option)},
+            expected=int(option),
+            reported=description.value_fn(state) if state else None,
+        )

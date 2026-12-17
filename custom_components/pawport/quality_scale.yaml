@@ -71,9 +71,7 @@ rules:
   exception-translations: done
   icon-translations: done
   reconfiguration-flow: done
-  repair-issues:
-    status: exempt
-    comment: Nothing a repair could fix; auth problems use reauthentication.
+  repair-issues: done
   stale-devices: done
 
   # Platinum

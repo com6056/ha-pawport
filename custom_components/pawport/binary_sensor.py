@@ -13,6 +13,7 @@ from homeassistant.components.binary_sensor.const import BinarySensorDeviceClass
 from homeassistant.const import EntityCategory, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from . import PawportConfigEntry
 from .coordinator import PawportCoordinator
@@ -28,6 +29,7 @@ from .models import (
     SENSOR_OUTDOOR_DOOR,
     SENSOR_OUTSIDE,
     Account,
+    DoorHealth,
     DoorState,
     SensorModule,
 )
@@ -100,6 +102,22 @@ SENSOR_MODULES: dict[int, BinarySensorEntityDescription] = {
     )
 }
 
+# The door's own health report (firmware 3.x), from its separate query.
+HEALTH = BinarySensorEntityDescription(
+    key="health",
+    translation_key="health",
+    device_class=BinarySensorDeviceClass.PROBLEM,
+    entity_category=EntityCategory.DIAGNOSTIC,
+)
+
+# Whether Sleep mode is on for a tag; it is switched in the Pawport app, which
+# needs the tag at the door to do it.
+TAG_SLEEP_MODE = BinarySensorEntityDescription(
+    key="sleep_mode",
+    translation_key="sleep_mode",
+    entity_category=EntityCategory.DIAGNOSTIC,
+)
+
 TAG_ONLINE = BinarySensorEntityDescription(
     key="online",
     device_class=BinarySensorDeviceClass.CONNECTIVITY,
@@ -135,6 +153,20 @@ async def async_setup_entry(
         async_add_entities,
         lambda a: a.tags,
         lambda tag_id: [PawportTagOnline(coordinator, tag_id, TAG_ONLINE)],
+    )
+    async_add_new_entities(
+        coordinator,
+        async_add_entities,
+        # Only doors that send a report (firmware 3.x), so older doors get no
+        # entity that would read unknown forever.
+        lambda a: [d for d, h in (a.door_health or {}).items() if d in a.doors and h.has_report],
+        lambda door_id: [PawportDoorHealth(coordinator, door_id, HEALTH)],
+    )
+    async_add_new_entities(
+        coordinator,
+        async_add_entities,
+        lambda a: [t for t, s in (a.tag_sleep or {}).items() if t in a.tags and s.supported],
+        lambda tag_id: [PawportTagSleepMode(coordinator, tag_id, TAG_SLEEP_MODE)],
     )
 
 
@@ -204,6 +236,12 @@ class PawportSensorModule(PawportDoorEntity, BinarySensorEntity):
         sensor = self.sensor
         return sensor.connected if sensor else None
 
+    @property
+    def extra_state_attributes(self) -> dict[str, object] | None:
+        """Return the sensor module's own firmware version."""
+        sensor = self.sensor
+        return {"firmware_version": sensor.firmware_version} if sensor else None
+
 
 class PawportTagOnline(PawportTagEntity, BinarySensorEntity):
     """Whether a Smart Pet Tag is reachable."""
@@ -213,3 +251,57 @@ class PawportTagOnline(PawportTagEntity, BinarySensorEntity):
         """Return whether the tag is online."""
         tag = self.tag
         return tag.is_online if tag else None
+
+
+class PawportDoorHealth(PawportDoorEntity, BinarySensorEntity):
+    """On when the door's own health report names a problem.
+
+    Its attributes carry the report, so the problem can be read off the
+    entity. Unknown while the door is offline or its report is stale, since
+    the cloud keeps serving the last one; unavailable while the health query
+    is not answering.
+    """
+
+    @property
+    def health(self) -> DoorHealth | None:
+        """Return this door's health from the latest diagnostics query."""
+        return (self.coordinator.data.door_health or {}).get(self.door_id)
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the health query is not answering."""
+        return super().available and self.health is not None
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return whether the door reports a problem."""
+        health, state = self.health, self.door_state
+        if health is None or state is None or not state.online:
+            return None
+        return health.problem(dt_util.utcnow())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, object] | None:
+        """Return the door's report."""
+        health = self.health
+        if health is None:  # pragma: no cover - not read while unavailable
+            return None
+        return {**health.health, "fault_mask": health.fault_mask}
+
+
+class PawportTagSleepMode(PawportTagEntity, BinarySensorEntity):
+    """Whether Sleep mode is on for a tag."""
+
+    @property
+    def available(self) -> bool:
+        """Unavailable while the rest history query is not answering."""
+        return (
+            super().available
+            and (self.coordinator.data.tag_sleep or {}).get(self.tag_id) is not None
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return whether Sleep mode is on."""
+        sleep = (self.coordinator.data.tag_sleep or {}).get(self.tag_id)
+        return sleep.enabled if sleep else None

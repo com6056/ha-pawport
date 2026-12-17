@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
+import json
+import math
 from typing import Any
 
 # PET_TRANSIT_LOCATION in the app: where the pet was when it opened the door.
@@ -110,10 +112,15 @@ def _parse_date(value: Any) -> date | None:
 
 
 def _as_int(value: Any) -> int | None:
-    """Return value as an int when it is a number (not a bool), else None."""
+    """Return value as an int when it is a finite number (not a bool), else None.
+
+    JSON decoders accept NaN and Infinity, which int() refuses.
+    """
     if isinstance(value, bool):
         return None
-    if isinstance(value, int | float):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
         return int(value)
     return None
 
@@ -435,6 +442,15 @@ class Tag:
     def from_api(cls, data: dict[str, Any]) -> Tag:
         """Build from one ``tags`` element."""
         volts = data.get("batteryLevel")
+        millivolts = data.get("batteryVoltageMillivolts")
+        # The app 1.97.8 field, the same reading in millivolts (3034 next to
+        # 3.03 live), in case batteryLevel is ever dropped.
+        if (
+            volts is None
+            and isinstance(millivolts, int | float)
+            and not isinstance(millivolts, bool)
+        ):
+            volts = millivolts / 1000
         pet_id = data.get("petID")
         return cls(
             tag_id=str(data["tagID"]),
@@ -448,6 +464,259 @@ class Tag:
                 else None
             ),
             is_online=_as_bool(data.get("isOnline")),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TagFirmware:
+    """A tag's firmware versions, from the separate ``tagFirmware`` query."""
+
+    tag_id: str
+    version: str | None
+    latest_version: str | None
+
+
+def tag_firmware_from_api(user_context: dict[str, Any]) -> dict[str, TagFirmware]:
+    """Build tag firmware from a ``tagFirmware`` ``userContext``."""
+
+    def build(data: dict[str, Any]) -> TagFirmware:
+        version, latest = data.get("firmwareVersion"), data.get("latestAvailableFirmwareVersion")
+        return TagFirmware(
+            tag_id=str(data["tagID"]),
+            version=version if isinstance(version, str) and version else None,
+            latest_version=latest if isinstance(latest, str) and latest else None,
+        )
+
+    return _by_id(user_context.get("tags"), "tagID", build)
+
+
+# The door's own health report (firmware 3.x, cloudProtocol.state). Each
+# reads "healthy" when fine. Only that word has been seen, from one door, so
+# any other value counts as a problem rather than being guessed at.
+HEALTH_FIELDS = ("door_health", "power_health", "access_health", "ui_health", "fault_health")
+HEALTHY = "healthy"
+# A report is judged only while the door's heartbeat is this fresh. The
+# cloud keeps serving the last report after a door stops talking, and a
+# stale "healthy" is exactly what hid the December 2026 wedge.
+HEALTH_STALE_AFTER = timedelta(minutes=30)
+# Uptimes past this are not believed (about 10 years in milliseconds).
+_MAX_UPTIME_MS = 10 * 365 * 24 * 3600 * 1000
+# Scalars from the report worth having in a diagnostics download. An
+# allowlist, never the raw object: cloudProtocol also holds the door's
+# Matter setup code.
+_REPORT_DETAILS = (
+    "door_phase",
+    "latch_phase",
+    "lock_indicator",
+    "secure",
+    "status_reason",
+    "power_source",
+    "discovered_identity_count",
+    "authorized_identity_count",
+    "discovered_inventory_complete",
+    "fault_inventory_complete",
+)
+_MOTION_DETAILS = (
+    "motor_admitted_open",
+    "motor_admitted_close",
+    "position_motion_permitted",
+    "motor_fault_reason",
+    "rejection_reason",
+    "last_motion_stop_reason_name",
+)
+
+
+def _as_text(value: Any) -> str | None:
+    """Return a non-empty string, or a number as text, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    return value if isinstance(value, str) and value else None
+
+
+def _json_object(value: Any) -> dict[str, Any]:
+    """Return a JSON scalar as an object, whether sent decoded or as text."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _scalars(source: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """Return the listed keys whose values are plain scalars."""
+    return {
+        key: value for key in keys if isinstance(value := source.get(key), str | int | float | bool)
+    }
+
+
+def _fault_text(value: Any) -> str | None:
+    """Return a fault mask as text, keeping a whole-number float as its integer."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, float):
+        return str(value)
+    return _as_text(value)
+
+
+def _uptime_ms(value: Any) -> int | None:
+    """Return an uptime in milliseconds, sent as a number or as digits."""
+    # isascii too: str.isdecimal() accepts other scripts' digits, which int()
+    # reads, but nothing here should be sending them.
+    text = isinstance(value, str) and value.isascii() and value.isdecimal()
+    uptime = int(value) if text else _as_int(value)
+    return uptime if uptime is not None and 0 <= uptime <= _MAX_UPTIME_MS else None
+
+
+@dataclass(frozen=True, slots=True)
+class DoorHealth:
+    """A door's health report, from the separate ``doorHealth`` query.
+
+    Only the fields named here are kept. ``cloudProtocol`` also carries the
+    door's Matter setup code, which must never reach a log, a diagnostics
+    download or an attribute.
+    """
+
+    door_id: str
+    health: dict[str, str]
+    # The active fault bits as the door sent them, and as a number when they
+    # read as one ("0", "00", "0x0", 4, 4.0); None when not sent.
+    fault_mask: str | None
+    boot_generation: str | None
+    booted_at: datetime | None
+    heartbeat_at: datetime | None = None
+    details: dict[str, Any] = field(default_factory=dict, compare=False)
+
+    @property
+    def has_report(self) -> bool:
+        """Return whether the door sends a health report at all (firmware 3.x)."""
+        return bool(self.health) or self.fault_mask is not None
+
+    @property
+    def unrecognised(self) -> dict[str, str]:
+        """Return the health fields reading anything but healthy."""
+        return {name: value for name, value in self.health.items() if value != HEALTHY}
+
+    def problem(self, now: datetime) -> bool | None:
+        """Return whether the door reports a problem, or None if it can't be judged.
+
+        Not judged without a report, or once the door's heartbeat is older
+        than HEALTH_STALE_AFTER. A missing heartbeat field is not held
+        against the report, in case Pawport renames it.
+        """
+        if not self.has_report:
+            return None
+        if self.heartbeat_at is not None and now - self.heartbeat_at > HEALTH_STALE_AFTER:
+            return None
+        return bool(self.unrecognised) or self.faulted is True
+
+    @property
+    def faulted(self) -> bool | None:
+        """Return whether any fault bit is set; a mask that isn't a number counts as set."""
+        if self.fault_mask is None:
+            return None
+        text = self.fault_mask.strip().lower()
+        try:
+            return int(text, 16 if text.startswith("0x") else 10) != 0
+        except ValueError:
+            return True
+
+    @classmethod
+    def from_api(cls, door: dict[str, Any], state: dict[str, Any]) -> DoorHealth:
+        """Build from one ``doors`` element and the matching ``doorStates`` element."""
+        report = _json_object(_json_object(door.get("cloudProtocol")).get("state"))
+        health = {name: value for name in HEALTH_FIELDS if (value := _as_text(report.get(name)))}
+        generation = _as_text(state.get("bootGeneration")) or _as_text(
+            report.get("boot_generation")
+        )
+        # Read as uptime at the report's time: on 2026-12-16 it grew by
+        # exactly the wall-clock time between two reads 15 minutes apart.
+        booted_at = None
+        uptime_ms = _uptime_ms(report.get("power_observed_monotonic_ms"))
+        reported_at = _parse_time(report.get("updated_at"))
+        if uptime_ms is not None and reported_at is not None:
+            try:
+                booted_at = (reported_at - timedelta(milliseconds=uptime_ms)).replace(
+                    second=0, microsecond=0
+                )
+            except OverflowError:
+                booted_at = None
+        motion = report.get("motion_admission")
+        return cls(
+            door_id=str(door["doorID"]),
+            health=health,
+            fault_mask=_fault_text(report.get("active_fault_mask")),
+            boot_generation=generation,
+            booted_at=booted_at,
+            heartbeat_at=_parse_time(state.get("lastHeartbeatAt")),
+            details={
+                **_scalars(report, _REPORT_DETAILS),
+                **_scalars(motion if isinstance(motion, dict) else {}, _MOTION_DETAILS),
+            },
+        )
+
+
+def door_health_from_api(user_context: dict[str, Any]) -> dict[str, DoorHealth]:
+    """Build door health from a ``doorHealth`` ``userContext``."""
+    states = {
+        str(s["doorID"]): s
+        for s in user_context.get("doorStates") or []
+        if isinstance(s, dict) and s.get("doorID")
+    }
+    health: dict[str, DoorHealth] = {}
+    for door in user_context.get("doors") or []:
+        if not isinstance(door, dict) or not door.get("doorID"):
+            continue
+        door_id = str(door["doorID"])
+        # One door's malformed report must not cost the other doors theirs.
+        try:
+            health[door_id] = DoorHealth.from_api(door, states.get(door_id, {}))
+        except ValueError, TypeError, OverflowError, AttributeError:
+            continue
+    return health
+
+
+@dataclass(frozen=True, slots=True)
+class TagSleep:
+    """A tag's Sleep mode setting and its recent rests, from ``tagSleepHistory``.
+
+    Each rest is a stretch the tag paused itself while the pet lay still near
+    a door, so it did not keep opening it.
+    """
+
+    tag_id: str
+    supported: bool | None
+    enabled: bool | None
+    rests: tuple[datetime, ...]
+
+    def rests_since(self, start: datetime) -> int:
+        """Return how many rests began at or after ``start``."""
+        return sum(1 for rest in self.rests if rest >= start)
+
+    @property
+    def last_rest(self) -> datetime | None:
+        """Return when the latest rest began."""
+        return self.rests[-1] if self.rests else None
+
+    @classmethod
+    def from_api(cls, data: dict[str, Any]) -> TagSleep:
+        """Build from a ``tagSleepHistory`` tag."""
+        history = data.get("sleepHistory")
+        intervals = history.get("intervals") if isinstance(history, dict) else None
+        rests = sorted(
+            start
+            for interval in intervals or []
+            if isinstance(interval, dict)
+            and (start := _parse_time(interval.get("startAt"))) is not None
+        )
+        support = data.get("sleepModeSupport")
+        return cls(
+            tag_id=str(data["tagID"]),
+            supported=support == "SUPPORTED" if isinstance(support, str) else None,
+            enabled=_as_bool(data.get("sleepModeEnabled")),
+            rests=tuple(rests),
         )
 
 
@@ -495,19 +764,60 @@ class LockSchedule:
 
 @dataclass(frozen=True, slots=True)
 class LightSchedule:
-    """A door's light schedule; each door has at most one."""
+    """One of a door's light schedules.
+
+    Before app 1.97.8 a door had at most one and it had no ID or name, so
+    ``schedule_id`` and ``name`` are None for those.
+    """
 
     door_id: str
     enabled: bool | None
     start: str | None
     end: str | None
     days: tuple[str, ...]
+    schedule_id: str | None = None
+    name: str | None = None
+
+    @property
+    def key(self) -> str:
+        """Return the schedule's ID, or the door's for an unnamed one."""
+        return self.schedule_id or self.door_id
 
     @classmethod
     def from_api(cls, data: dict[str, Any]) -> LightSchedule:
         """Build from one ``doorLightSchedules`` element."""
+        schedule_id, name = data.get("lightScheduleID"), data.get("name")
         return cls(
             door_id=str(data["doorID"]),
+            enabled=_as_bool(data.get("isEnabled")),
+            start=data.get("startTime"),
+            end=data.get("endTime"),
+            days=_days(data.get("days")),
+            schedule_id=str(schedule_id) if schedule_id else None,
+            name=name if isinstance(name, str) and name else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class OpenSchedule:
+    """A roam schedule: the door held open during a window (app 1.97.8)."""
+
+    schedule_id: str
+    door_id: str
+    name: str | None
+    enabled: bool | None
+    start: str | None
+    end: str | None
+    days: tuple[str, ...]
+
+    @classmethod
+    def from_api(cls, door_id: str, data: dict[str, Any]) -> OpenSchedule:
+        """Build from one ``doors[].openSchedules`` element."""
+        name = data.get("name")
+        return cls(
+            schedule_id=str(data["openScheduleID"]),
+            door_id=door_id,
+            name=name if isinstance(name, str) and name else None,
             enabled=_as_bool(data.get("isEnabled")),
             start=data.get("startTime"),
             end=data.get("endTime"),
@@ -535,7 +845,14 @@ class Account:
     pets: dict[str, Pet] = field(default_factory=dict)
     tags: dict[str, Tag] = field(default_factory=dict)
     lock_schedules: dict[str, LockSchedule] = field(default_factory=dict)
+    # Keyed by LightSchedule.key.
     light_schedules: dict[str, LightSchedule] = field(default_factory=dict)
+    open_schedules: dict[str, OpenSchedule] = field(default_factory=dict)
+    # From the separate diagnostics queries; None while a query has not
+    # answered, so its entities read unavailable rather than disappearing.
+    tag_firmware: Mapping[str, TagFirmware] | None = None
+    door_health: Mapping[str, DoorHealth] | None = None
+    tag_sleep: Mapping[str, TagSleep] | None = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
@@ -552,9 +869,11 @@ class Account:
             user_context.get("doorStates"), "doorID", DoorState.from_api
         )
         doors: dict[str, Door] = {}
+        raw_doors: dict[str, dict[str, Any]] = {}
         for d in user_context.get("doors") or []:
             if not isinstance(d, dict) or not d.get("doorID"):
                 continue
+            raw_doors[str(d["doorID"])] = d
             door_id = str(d["doorID"])
             doors[door_id] = Door(
                 door_id=door_id,
@@ -595,8 +914,18 @@ class Account:
             lock_schedules=_by_id(
                 user_context.get("doorLockSchedules"), "doorLockScheduleID", LockSchedule.from_api
             ),
-            light_schedules=_by_id(
-                user_context.get("doorLightSchedules"), "doorID", LightSchedule.from_api
-            ),
+            light_schedules={
+                schedule.key: schedule
+                for raw in user_context.get("doorLightSchedules") or []
+                if isinstance(raw, dict)
+                and raw.get("doorID")
+                and (schedule := LightSchedule.from_api(raw))
+            },
+            open_schedules={
+                str(raw["openScheduleID"]): OpenSchedule.from_api(door_id, raw)
+                for door_id, door in raw_doors.items()
+                for raw in door.get("openSchedules") or []
+                if isinstance(raw, dict) and raw.get("openScheduleID")
+            },
             raw=user_context,
         )

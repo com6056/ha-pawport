@@ -77,9 +77,15 @@ class PawportNumber(PawportDoorEntity, NumberEntity):
     def native_value(self) -> int | None:
         """Return the current setting."""
         state = self.door_state
-        return self.entity_description.value_fn(state) if state else None
+        return self.settled(self.entity_description.value_fn(state) if state else None)
 
     async def async_set_native_value(self, value: float) -> None:
         """Change the setting."""
         description = self.entity_description
-        await self.async_send(description.command, {description.argument: int(value)})
+        state = self.door_state
+        await self.async_send(
+            description.command,
+            {description.argument: int(value)},
+            expected=int(value),
+            reported=description.value_fn(state) if state else None,
+        )

@@ -8,6 +8,8 @@ path from entity to HTTP request is exercised.
 from __future__ import annotations
 
 import copy
+from datetime import UTC, datetime
+import re
 from typing import Any
 
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -58,7 +60,52 @@ DOOR_STATE: dict[str, Any] = {
     "lightningLockEnabled": False,
     "rainLockActive": False,
     "lightningLockActive": False,
+    # Firmware 3.x, read by the separate doorHealth query.
+    "bootGeneration": "16973971381026981907",
+    "lastHeartbeatAt": None,  # set to "now" by user_context()
 }
+
+# doors[].cloudProtocol (a JSON scalar) for the doorHealth query, trimmed
+# from a live firmware 3.0.52 door.
+HEALTH_REPORT: dict[str, Any] = {
+    "updated_at": "2026-12-16 04:48:35",
+    "power_observed_monotonic_ms": "8955398",
+    "boot_generation": "16973971381026981907",
+    "door_health": "healthy",
+    "power_health": "healthy",
+    "access_health": "healthy",
+    "ui_health": "healthy",
+    "fault_health": "healthy",
+    "active_fault_mask": "0",
+    "latch_phase": "locked",
+    "authorized_identity_count": 2,
+    "motion_admission": {"motor_admitted_open": True, "rejection_reason": 0},
+}
+
+ROAM_SCHEDULE_ID = "roam-1"
+ROAM_SCHEDULE: dict[str, Any] = {
+    "openScheduleID": ROAM_SCHEDULE_ID,
+    "name": "Daytime",
+    "isEnabled": False,
+    "startTime": "09:00",
+    "endTime": "17:00",
+    "days": {"Mon": True, "Tue": True, "Wed": True, "Thu": True, "Fri": True},
+}
+
+# tagSleepHistory for the tag: two rests, one with no start (the cloud sends
+# such entries after a tag resets).
+SLEEP_HISTORY: dict[str, Any] = {
+    "sleepModeSupport": "SUPPORTED",
+    "sleepModeEnabled": True,
+    "sleepHistory": {
+        "intervals": [
+            {"startAt": "2026-10-06T17:44:09.782Z", "endAt": "2026-10-06T17:44:40.782Z"},
+            {"startAt": "2026-10-06T17:21:24.782Z", "endAt": "2026-10-06T17:22:25.782Z"},
+            {"startAt": None, "endAt": None},
+        ]
+    },
+}
+MATTER_CODE = "MT:TEST-NOT-A-REAL-CODE"
 
 # The real door lists its inside and outside sensor modules.
 SENSORS: list[dict[str, Any]] = [
@@ -97,6 +144,9 @@ TAG: dict[str, Any] = {
     "petID": PET_ID,
     "batteryLevel": 2.96,  # volts, 80% on the app's 2.0-3.2 V scale
     "isOnline": True,
+    # Read by the separate tagFirmware query.
+    "firmwareVersion": "3.0.19",
+    "latestAvailableFirmwareVersion": "3.0.19",
 }
 
 SCHEDULE_ID = "sched-1"
@@ -164,9 +214,17 @@ def user_context() -> dict[str, Any]:
                 "name": "Dog Door",
                 "homeID": "home-1",
                 "sensors": copy.deepcopy(SENSORS),
+                "openSchedules": [copy.deepcopy(ROAM_SCHEDULE)],
+                "cloudProtocol": {
+                    "version": 2,
+                    "matterOnboardingPayload": MATTER_CODE,
+                    "state": copy.deepcopy(HEALTH_REPORT),
+                },
             }
         ],
-        "doorStates": [copy.deepcopy(DOOR_STATE)],
+        "doorStates": [
+            {**copy.deepcopy(DOOR_STATE), "lastHeartbeatAt": datetime.now(UTC).isoformat()}
+        ],
         "pets": [copy.deepcopy(PET)],
         "tags": [copy.deepcopy(TAG)],
         "doorLockSchedules": [copy.deepcopy(LOCK_SCHEDULE)],
@@ -196,6 +254,10 @@ class FakePawport:
         # real cloud in the seconds before a change lands.
         self.lagging = False
         self.codes_sent: list[str] = []
+        self.sleep: dict[str, dict[str, Any]] = {TAG_ID: copy.deepcopy(SLEEP_HISTORY)}
+        # field -> GraphQL type: fields the cloud answers as unknown, the way
+        # Apollo does when a field is renamed or removed.
+        self.unknown_fields: dict[str, str] = {}
         self.mocker: AiohttpClientMocker | None = None
 
     def install(self, mocker: AiohttpClientMocker) -> None:
@@ -266,9 +328,28 @@ class FakePawport:
                     ]
                 },
             )
-        if operation == "authDataGet":
+        for name, type_name in self.unknown_fields.items():
+            if re.search(rf"(?<![\w$]){name}\b(?!\s*:)", data["query"]):
+                message = f'Cannot query field "{name}" on type "{type_name}".'
+                return self._respond(method, url, 400, {"errors": [{"message": message}]})
+        if operation in ("authDataGet", "tagFirmware", "doorHealth"):
             return self._respond(method, url, 200, {"data": {"userContext": self.context}})
         variables = data["variables"]
+        if operation == "mobileDoorLiveSnapshot":
+            doors = [
+                {"doorID": state["doorID"], "state": state} for state in self.context["doorStates"]
+            ]
+            return self._respond(method, url, 200, {"data": {operation: {"doors": doors}}})
+        if operation == "tagSleepHistory":
+            tag = self.sleep.get(variables["tagID"])
+            body = {"tag": {"tagID": variables["tagID"], **tag} if tag is not None else None}
+            return self._respond(method, url, 200, {"data": {"userContext": body}})
+        if operation == "doorOpenScheduleEnabledSet":
+            self.commands.append((operation, variables))
+            for schedule in self.context["doors"][0]["openSchedules"]:
+                if schedule["openScheduleID"] == variables["openScheduleID"]:
+                    schedule["isEnabled"] = variables["enabled"]
+            return self._respond(method, url, 200, {"data": {operation: True}})
         if operation == "doorLockScheduleEnabledSet":
             self.commands.append((operation, variables))
             for schedule in self.context["doorLockSchedules"]:
@@ -347,4 +428,4 @@ async def setup_entry(hass: HomeAssistant, entry: MockConfigEntry) -> None:
     """Add and set up a config entry."""
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
